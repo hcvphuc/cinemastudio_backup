@@ -772,7 +772,12 @@ OUTPUT ONLY THE PROMPT. DO NOT OUTPUT MARKDOWN OR EXPLANATION.`;
 
                 // IDENTITY LOCK: When characters have reference images, enforce strict consistency
                 if (hasCharFaceRefs) {
-                    charPrompt += ` Keep each character's face and body identical to their reference photo.`;
+                    charPrompt += ` [IDENTITY LOCK - CRITICAL]: Keep EXACT facial features, bone structure, skin tone, hairstyle, and body proportions from reference images. NO variations, NO changes to face structure. Characters must be 100% recognizable from their reference sheets. Copy ALL clothing, accessories, and props EXACTLY as shown.`;
+                }
+
+                // FORCE REALISTIC: Override non-realistic styles when identity refs exist
+                if (forceRealistic) {
+                    charPrompt += ` !!! STYLE OVERRIDE: FORCE CINEMATIC REALISTIC STYLE. Ignore any non-realistic style instructions. Character identity references REQUIRE photorealistic rendering to maintain face consistency. !!!`;
                 }
             } else if (isDocumentary) {
                 // DOCUMENTARY MODE: Always use realistic style
@@ -1228,8 +1233,11 @@ ${equipmentNegativePrompt}
 
 ${directorDNAPrompt}
 
+[CHARACTERS & APPEARANCE - HIGHEST IDENTITY PRIORITY]:
+${charPrompt}
+
 [VISUAL CORE - SUBJECT & ACTION]:
-!!! PRIMARY SCENE DESCRIPTION (HIGHEST PRIORITY) !!!: ${cleanedContext}
+${cleanedContext}
 ${coreActionEmphasis}
 ${characterStateContinuity}
 ${continuityLinkInstruction}
@@ -1239,9 +1247,6 @@ ${environmentLockPrompt}
 ${cameraAngleOverrideFromDOP ? `FORCED CAMERA: ${cameraAngleOverrideFromDOP} (DOP OVERRIDE - MUST USE THIS EXACT ANGLE)` : scaleCmd} ${scaleLockInstruction} ${noDriftGuard}
 ${cameraProgressionPrompt}
 CAMERA: ${effectiveCameraPrompt}
-
-[CHARACTERS & APPEARANCE]:
-${charPrompt}
 
 [ENVIRONMENT & ATMOSPHERE]:
 ${groupEnvAnchor}
@@ -1389,7 +1394,15 @@ The text prompt below describes the ACTUAL scene you must create.` });
 5. BODY: Same build, proportions, posture
 !!! DO NOT substitute, modify, or "adapt" ANY clothing or accessories based on the scene context. The outfit in this reference sheet is NON-NEGOTIABLE. !!!
 ${isReentry ? 'This character is re-entering the scene — use this exact appearance.' : ''}`
-                            : `This is the identity reference for "${char.name}". Generate this exact person with this exact face, body, clothing, and accessories.${isReentry ? ' This character is re-entering the scene — use this exact appearance.' : ''}`;
+                            : `🔒 [IDENTITY REFERENCE - ${char.name.toUpperCase()}]: This image is the AUTHORITATIVE visual identity for "${char.name}".
+!!! STRICT IDENTITY LOCK !!!
+1. FACE: Copy the EXACT facial structure, eyes, nose, mouth, skin tone, age marks
+2. HAIR: Same hairstyle, color, length — NO changes
+3. BODY: Same build and proportions
+4. CLOTHING: Wear the EXACT outfit shown — same colors, patterns, materials
+5. ACCESSORIES: Copy ALL visible accessories exactly
+Do NOT generate a different face. Do NOT create a "similar" face. This EXACT person must appear.
+${isReentry ? 'This character is re-entering the scene — use this exact appearance.' : ''}`;
 
                         parts.push({ text: instruction });
                         parts.push(createInlineData(identityData.data, identityData.mimeType));
@@ -1413,12 +1426,17 @@ ${isReentry ? 'This character is re-entering the scene — use this exact appear
                 const bodyRefs: { type: string, img: string }[] = [];
                 if (char.bodyImage) {
                     bodyRefs.push({ type: 'FULL BODY', img: char.bodyImage });
+                } else if (char.masterImage && !char.faceImage) {
+                    // FALLBACK: Use masterImage as body reference when no bodyImage AND no faceImage
+                    // (If faceImage exists, identity was already injected above — masterImage adds nothing new)
+                    bodyRefs.push({ type: 'FULL BODY (master fallback)', img: char.masterImage });
+                    console.log(`[ImageGen] 🔄 Using masterImage as BODY fallback for ${char.name}`);
                 }
                 if (isPro) {
                     if (char.sideImage) bodyRefs.push({ type: 'SIDE VIEW', img: char.sideImage });
                     if (char.backImage) bodyRefs.push({ type: 'BACK VIEW', img: char.backImage });
                 }
-                if (bodyRefs.length === 0 && !char.faceImage) continue;
+                if (bodyRefs.length === 0) continue;
 
                 const refDataArray = await Promise.all(
                     bodyRefs.map(ref => safeGetImageData(ref.img).then(data => ({ ref, data })))
