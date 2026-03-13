@@ -1213,7 +1213,7 @@ John enters the room, wearing a tailored Armani suit..."
                                 </h3>
                                 <div className="grid grid-cols-2 gap-2">
                                     {analysisResult.chapters.map((ch, i) => (
-                                        <div key={ch.id} className="bg-zinc-800/50 border border-zinc-700 rounded-lg p-3">
+                                        <div key={`${ch.id}_${i}`} className="bg-zinc-800/50 border border-zinc-700 rounded-lg p-3">
                                             <div className="text-sm font-medium text-white">{ch.title}</div>
                                             <div className="text-xs text-zinc-500">{ch.suggestedTimeOfDay} • {ch.suggestedWeather}</div>
                                         </div>

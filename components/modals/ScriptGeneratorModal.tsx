@@ -516,7 +516,7 @@ export const ScriptGeneratorModal: React.FC<ScriptGeneratorModalProps> = ({
                             {previewData?.groups.map((group, groupIdx) => {
                                 const groupScenes = previewData.scenes.filter(s => s.group_id === group.id);
                                 return (
-                                    <div key={group.id} className="border border-purple-500/20 rounded-xl overflow-hidden bg-purple-500/5">
+                                    <div key={`${group.id}_${groupIdx}`} className="border border-purple-500/20 rounded-xl overflow-hidden bg-purple-500/5">
                                         <div className="bg-purple-900/20 p-3 flex flex-col md:flex-row md:items-center gap-4 border-b border-purple-500/20">
                                             <div className="flex-1">
                                                 <input

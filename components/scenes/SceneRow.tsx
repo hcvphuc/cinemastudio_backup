@@ -140,8 +140,8 @@ export const SceneRow: React.FC<SceneRowProps> = ({
                         title="Assign to Group"
                     >
                         <option value="">No Group</option>
-                        {sceneGroups?.map(g => (
-                            <option key={g.id} value={g.id}>{g.name}</option>
+                        {sceneGroups?.map((g, gIdx) => (
+                            <option key={`${g.id}_${gIdx}`} value={g.id}>{g.name}</option>
                         ))}
                     </select>
                 </div>

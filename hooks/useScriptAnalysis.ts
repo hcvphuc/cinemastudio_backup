@@ -875,12 +875,25 @@ RESPOND WITH JSON ONLY:
             const result: ScriptAnalysisResult = {
                 totalWords: wordCount,
                 estimatedDuration: estimatedTotalDuration,
-                chapters: (parsed.chapters || []).map((ch: any) => ({
-                    ...ch,
-                    startIndex: 0,
-                    endIndex: 0,
-                    estimatedDuration: Math.ceil(estimatedTotalDuration / (parsed.chapters?.length || 1))
-                })),
+                chapters: (() => {
+                    // DEDUP: AI may create multiple chapters with same ID (e.g. two "chapter_displacement")
+                    // Merge duplicates to prevent React duplicate key errors across all components
+                    const rawChapters = (parsed.chapters || []).map((ch: any) => ({
+                        ...ch,
+                        startIndex: 0,
+                        endIndex: 0,
+                        estimatedDuration: Math.ceil(estimatedTotalDuration / (parsed.chapters?.length || 1))
+                    }));
+                    const seen = new Map<string, any>();
+                    for (const ch of rawChapters) {
+                        if (!seen.has(ch.id)) {
+                            seen.set(ch.id, ch);
+                        } else {
+                            console.warn(`[ScriptAnalysis] ⚠️ Duplicate chapter ID "${ch.id}" — merging into first occurrence`);
+                        }
+                    }
+                    return Array.from(seen.values());
+                })(),
                 characters: parsed.characters || [],
                 locations: (parsed.locations || []).map((loc: any) => ({
                     ...loc,

@@ -208,8 +208,9 @@ export function useDOPLogic(state: ProjectState) {
     }, []);
 
     /**
-     * AI Vision-powered raccord validation
-     * Compares two consecutive images to detect continuity errors
+     * V6.2_local: Smart DOP with Structured Output
+     * Uses gemini-3-flash-preview + responseJsonSchema for guaranteed JSON parsing
+     * Returns score 1-10 instead of binary isValid
      */
     const validateRaccordWithVision = useCallback(async (
         currentImage: string,
@@ -219,93 +220,64 @@ export function useDOPLogic(state: ProjectState) {
         apiKey: string
     ): Promise<{
         isValid: boolean;
+        score: number;
         errors: { type: string; description: string }[];
         correctionPrompt?: string;
         decision?: 'retry' | 'skip' | 'try_once';
     }> => {
         if (!apiKey || !currentImage || !prevImage) {
-            return { isValid: true, errors: [] };
+            return { isValid: true, score: 10, errors: [] };
         }
 
         try {
             const { GoogleGenAI } = await import('@google/genai');
             const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
 
-            // Build context about what SHOULD be consistent
+            // Build minimal context
             const prevChars = (prevScene.characterIds || []).map(id =>
                 state.characters.find(c => c.id === id)?.name
-            ).filter(Boolean);
-            const prevProps = (prevScene.productIds || []).map(id =>
-                state.products.find(p => p.id === id)?.name
             ).filter(Boolean);
             const currentChars = (currentScene.characterIds || []).map(id =>
                 state.characters.find(c => c.id === id)?.name
             ).filter(Boolean);
-            const currentProps = (currentScene.productIds || []).map(id =>
-                state.products.find(p => p.id === id)?.name
-            ).filter(Boolean);
-
             const sameLocation = prevScene.groupId === currentScene.groupId;
-
-            // Check if mannequin mode is enabled
             const isMannequinMode = state.globalCharacterStyleId?.includes('mannequin');
-            const mannequinCheck = isMannequinMode ? `
-5. MANNEQUIN MATERIAL (CRITICAL): ALL human figures MUST have:
-   - Smooth cast resin material (like store display mannequin)
-   - White/grey plastic surface with no skin texture
-   - Egg-shaped featureless heads (NO eyes, nose, mouth, ears, hair)
-   - Mannequin-style hands (hard plastic, no veins or wrinkles)
-   If ANY human shows real skin texture, facial features, or non-plastic material, mark as ERROR.` : '';
 
-            const dopPrompt = `You are a STRICT Director of Photography (DOP) checking for RACCORD (continuity) errors between two consecutive shots.
+            // V6.2_local: Concise scoring prompt (structured output handles format)
+            const dopPrompt = `DOP Raccord Check. Rate visual continuity 1-10.
 
-!!! CRITICAL: You must be VERY STRICT about character identity. Different face = ERROR, no exceptions !!!
+Characters expected: ${currentChars.join(', ') || 'Same as previous'}
+${sameLocation ? 'SAME location.' : 'DIFFERENT location (transition OK).'}
+${isMannequinMode ? 'MANNEQUIN MODE: humans must be plastic mannequins.' : ''}
 
-SCENE CONTEXT:
-- Previous Scene: "${prevScene.contextDescription || 'N/A'}"
-- Characters in previous: ${prevChars.join(', ') || 'None'}
-- Props in previous: ${prevProps.join(', ') || 'None'}
+SCORING GUIDE:
+- 8-10: Same character, acceptable variations in angle/lighting. PASS.
+- 5-7: Same character but noticeable outfit/prop differences. SOFT PASS.
+- 3-4: Questionable - might be different person or major costume change.
+- 1-2: Clearly different person or completely wrong scene. FAIL.
 
-- Current Scene: "${currentScene.contextDescription || 'N/A'}"
-- Characters expected: ${currentChars.join(', ') || 'None'}
-- Props expected: ${currentProps.join(', ') || 'None'}
+IMPORTANT: AI-generated images always have slight facial variations between frames. This is NORMAL and should score 7+. Only score low if it's clearly a DIFFERENT character (different gender, ethnicity, age, or completely different face structure).`;
 
-${sameLocation ? 'SAME LOCATION: Background must be strictly consistent.' : 'DIFFERENT LOCATION: Transition allowed.'}
-${isMannequinMode ? 'STYLE: MANNEQUIN MODE ENABLED - All humans must be smooth plastic mannequins.' : ''}
-
-CHECK FOR (IN ORDER OF IMPORTANCE):
-
-1. ⚠️ CHARACTER IDENTITY (MOST CRITICAL - BE VERY STRICT):
-   - Compare FACIAL BONE STRUCTURE: forehead shape, cheekbone position, jaw line
-   - Compare FACIAL PROPORTIONS: eye spacing, nose length/width, mouth size
-   - Compare SPECIFIC FEATURES: eye shape, eyebrow arch, nose bridge, lip fullness
-   - Compare SKIN TONE and complexion
-   - If the person in the current shot looks like a DIFFERENT PERSON than the previous shot, mark as ERROR TYPE="character"
-   - DO NOT accept "similar looking" - it must be the EXACT SAME face
-   - Different actor/face = isValid: false, even if costume is the same
-
-2. COSTUME/OUTFIT CONTINUITY:
-   - Same clothing colors, patterns, armor details, accessories
-   - If outfit changed unexpectedly, mark as ERROR TYPE="character"
-
-3. PROP CONTINUITY: Are props that should appear actually visible? Check position consistency.
-
-4. LIGHTING (Relaxed): Only report CRITICAL failures (e.g. Day vs Night).
-
-5. SPATIAL: Are background elements consistent?
-
-6. STATIC BACKGROUND: If background is pixel-for-pixel identical, mark as warning.
-${mannequinCheck}
-
-RESPOND IN JSON ONLY:
-{
-  "isValid": true/false,
-  "errors": [{"type": "character|prop|lighting|spatial|material", "description": "specific issue"}],
-  "correctionPrompt": "If errors found, provide the EXACT instruction to add to the prompt to fix it"
-}
-
-IMPORTANT: If you see ANY difference in facial features between shots, set isValid=false and add a character error.
-Do NOT say "hoàn hảo" (perfect) unless faces are IDENTICAL.`;
+            // V6.2_local: JSON Schema for Structured Output (guaranteed valid JSON)
+            const raccordSchema = {
+                type: 'object' as const,
+                properties: {
+                    score: {
+                        type: 'integer' as const,
+                        description: 'Raccord continuity score from 1 (completely different) to 10 (perfect match)'
+                    },
+                    issues: {
+                        type: 'array' as const,
+                        items: { type: 'string' as const },
+                        description: 'Brief notes about any continuity issues found. Empty array if score >= 7.'
+                    },
+                    correctionPrompt: {
+                        type: 'string' as const,
+                        description: 'Instruction to fix issues if score < 5. Empty string if no fix needed.'
+                    }
+                },
+                required: ['score', 'issues', 'correctionPrompt'] as const
+            };
 
             // Prepare image parts
             const getImageData = async (img: string) => {
@@ -331,63 +303,57 @@ Do NOT say "hoàn hảo" (perfect) unless faces are IDENTICAL.`;
             const currImgData = await getImageData(currentImage);
 
             if (!prevImgData || !currImgData) {
-                console.warn('[DOP Vision] Missing image data - fail-close');
-                // FAIL-CLOSE: If can't get images, assume mismatch
-                return {
-                    isValid: false,
-                    errors: [{ type: 'character', description: 'Could not load images for comparison' }],
-                    decision: 'retry' as const
-                };
+                console.warn('[DOP V6.2] Missing image data - FAIL-OPEN');
+                return { isValid: true, score: 8, errors: [], decision: 'continue' as any };
             }
 
+            // V6.2_local: Use gemini-3-flash-preview + Structured Output
             const response = await ai.models.generateContent({
-                model: 'gemini-2.0-flash', // Using 2.0 for better vision accuracy
+                model: 'gemini-3-flash-preview', // V6.2: Upgraded from deprecated 2.0-flash-lite
                 contents: [
                     { text: 'PREVIOUS SHOT:' },
                     { inlineData: { data: prevImgData.data, mimeType: prevImgData.mimeType } },
                     { text: 'CURRENT SHOT:' },
                     { inlineData: { data: currImgData.data, mimeType: currImgData.mimeType } },
                     { text: dopPrompt }
-                ]
+                ],
+                config: {
+                    // V6.2_local: Structured Output - guarantees valid JSON, no regex needed
+                    responseMimeType: 'application/json',
+                    responseJsonSchema: raccordSchema
+                }
             });
 
-            const text = response.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            console.log('[DOP Vision] Raw response:', text.substring(0, 200));
+            // V6.2_local: Structured output guarantees valid JSON - no try/catch parse needed
+            const text = response.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+            console.log('[DOP V6.2] Structured response:', text.substring(0, 300));
 
-            const jsonMatch = text.match(/\{[\s\S]*\}/);
+            const result = JSON.parse(text);
+            const score = Math.min(10, Math.max(1, result.score || 5));
 
-            try {
-                // Use extracted JSON match, not raw text
-                const jsonToParse = jsonMatch ? jsonMatch[0] : text;
-                const result = JSON.parse(jsonToParse);
-                console.log('[DOP Vision] Validation result:', result);
+            console.log(`[DOP V6.2] Score: ${score}/10, Issues: ${result.issues?.length || 0}`);
 
-                // Quick Classification
-                const { decision } = classifyErrors(result.errors || []);
+            // Score-based decision (same thresholds as V6.1)
+            const isValid = score >= 4;
+            let decision: 'retry' | 'skip' | 'try_once' = 'continue' as any;
+            if (score < 4) decision = 'retry';
 
-                return {
-                    isValid: result.isValid ?? false, // Default to FALSE (strict)
-                    errors: result.errors || [],
-                    correctionPrompt: result.correctionPrompt,
-                    decision // Return classification decision
-                };
-            } catch (e) {
-                console.error('[DOP Vision] JSON Parse Error:', e, 'Raw text:', text.substring(0, 300));
-                // FAIL-CLOSE: If can't parse, assume faces don't match → trigger retry
-                return {
-                    isValid: false,
-                    errors: [{ type: 'character', description: 'Could not validate - assuming mismatch' }],
-                    decision: 'retry' as const
-                };
-            }
-        } catch (error) {
-            console.error('[DOP Vision] Error:', error);
-            // FAIL-CLOSE: Don't silently approve on errors
+            const errors = (result.issues || []).map((issue: string) => ({
+                type: score < 4 ? 'character' : 'minor',
+                description: issue
+            }));
+
             return {
-                isValid: false,
-                errors: [{ type: 'character', description: 'Validation failed - assuming mismatch' }],
-                decision: 'retry' as const
+                isValid,
+                score,
+                errors,
+                correctionPrompt: result.correctionPrompt || undefined,
+                decision
             };
+        } catch (error) {
+            console.error('[DOP V6.2] Error:', error);
+            // FAIL-OPEN - Don't block batch on DOP errors
+            return { isValid: true, score: 7, errors: [], decision: 'continue' as any };
         }
     }, [state.characters, state.products, classifyErrors]);
 

@@ -23,7 +23,7 @@ export const ScreenplayView: React.FC<ScreenplayViewProps> = ({ state }) => {
                 {state.sceneGroups.map((group, groupIdx) => {
                     const groupScenes = state.scenes.filter(s => s.groupId === group.id);
                     return (
-                        <div key={group.id} className="scene-group space-y-6">
+                        <div key={`${group.id}_${groupIdx}`} className="scene-group space-y-6">
                             {groupScenes.map((scene, sceneIdx) => (
                                 <div key={scene.id} className="scene-block space-y-4 break-inside-avoid">
                                     {/* Slugline */}

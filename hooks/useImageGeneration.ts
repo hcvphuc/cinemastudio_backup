@@ -583,13 +583,26 @@ export function useImageGeneration(
             cleanedContext = cleanedContext.replace(/\s+/g, ' ').trim();
 
             // --- PROMPT LENGTH OPTIMIZATION ---
-            // Strip verbose sections that AI may ignore anyway
-            // SCENE STATE MEMORY is already handled by extractPoseFromVO, so remove redundant text prompts
-            // NOTE: LOCATION ANCHOR is KEPT as it's critical for scene diversity!
+            // Strip TAG MARKERS from cleanedContext but KEEP the visual content inside
+            // CRITICAL: Tags like [LOCATION ANCHOR]...[/LOCATION ANCHOR] may contain
+            // the ENTIRE visual description. Deleting them = losing scene context!
+            // Strategy: 
+            //   - Tags with VISUAL CONTENT (LOCATION ANCHOR, SCENE STATE MEMORY): Extract content, remove tag markers
+            //   - Tags with SYSTEM DUPLICATES (DIRECTOR DNA, CAMERA STYLE, CHARACTER STYLE): Remove entirely (handled by dedicated vars)
             cleanedContext = cleanedContext
-                .replace(/\[SCENE STATE MEMORY[^\]]*\]:?[^[]*(?=\[|$)/gi, '')
-                // REMOVED: .replace(/\[LOCATION ANCHOR[^\]]*\]:?[^[]*(?=\[|$)/gi, '')  
-                // ^^ DO NOT STRIP LOCATION ANCHOR - it's essential for distinguishing scenes!
+                // EXTRACT content from paired tags [TAG]content[/TAG] — keep content, remove markers
+                .replace(/\[SCENE STATE MEMORY\]([\s\S]*?)\[\/SCENE STATE MEMORY\]/gi, '$1')
+                .replace(/\[LOCATION ANCHOR\]([\s\S]*?)\[\/LOCATION ANCHOR\]/gi, '$1')
+                // EXTRACT content from unpaired tags [TAG]: content... (content runs to next [ or end)
+                .replace(/\[SCENE STATE MEMORY[^\]]*\]:?\s*/gi, '')
+                .replace(/\[LOCATION ANCHOR[^\]]*\]:?\s*/gi, '')
+                // REMOVE entirely — these are duplicates handled by directorDNAPrompt, cinematographyPrompt, authoritativeStyle
+                .replace(/\[DIRECTOR DNA\][\s\S]*?\[\/DIRECTOR DNA\]/gi, '')
+                .replace(/\[DIRECTOR DNA[^\]]*\]:?[^[]*(?=\[|$)/gi, '')
+                .replace(/\[CAMERA STYLE\][\s\S]*?\[\/CAMERA STYLE\]/gi, '')
+                .replace(/\[CAMERA STYLE[^\]]*\]:?[^[]*(?=\[|$)/gi, '')
+                .replace(/\[CHARACTER STYLE\][\s\S]*?\[\/CHARACTER STYLE\]/gi, '')
+                .replace(/\[CHARACTER STYLE[^\]]*\]:?[^[]*(?=\[|$)/gi, '')
                 .trim();
 
             // Warn if context is excessively long
@@ -685,6 +698,23 @@ OUTPUT ONLY THE PROMPT. DO NOT OUTPUT MARKDOWN OR EXPLANATION.`;
             // Includes characterSheet (new), faceImage (legacy), masterImage (fallback)
             const hasCharFaceRefs = selectedChars.some(c => c.characterSheet || c.faceImage || c.bodyImage || c.masterImage);
 
+            // --- STRIP CLOTHING CUES FROM CONTEXT (Character Outfit Consistency) ---
+            // When characters have body reference images, remove implicit clothing descriptions
+            // from context to prevent AI from substituting outfits based on scene description.
+            // Principle: "Remove conflict" (llm-prompt-optimizer skill)
+            if (selectedChars.some(c => c.bodyImage || c.characterSheet)) {
+                const beforeStrip = cleanedContext;
+                cleanedContext = cleanedContext
+                    .replace(/,?\s*wearing\s+[^,.;]+/gi, '')
+                    .replace(/,?\s*dressed\s+in\s+[^,.;]+/gi, '')
+                    .replace(/,?\s*in\s+a\s+(jacket|shirt|dress|suit|uniform|coat|hoodie|sweater|blouse|t-shirt|jeans|pants|shorts|skirt)[^,.;]*/gi, '')
+                    .replace(/,?\s*with\s+a\s+(hat|cap|scarf|tie|bowtie|glasses|sunglasses|backpack|purse|handbag)[^,.;]*/gi, '')
+                    .replace(/\s+/g, ' ').trim();
+                if (beforeStrip !== cleanedContext) {
+                    console.log('[ImageGen] 👔 Stripped clothing cues from context (characters have body/sheet refs)');
+                }
+            }
+
             if (selectedChars.length > 0) {
                 // Find group to check for overrides
                 const group = sceneToUpdate.groupId
@@ -699,6 +729,9 @@ OUTPUT ONLY THE PROMPT. DO NOT OUTPUT MARKDOWN OR EXPLANATION.`;
 
                     if (override) {
                         desc += `. MANDATORY OUTFIT OVERRIDE: ${override}. IGNORE PRIOR CLOTHING DETAILS`;
+                    } else if (c.characterSheet || c.bodyImage) {
+                        // EXACT OUTFIT LOCK: When character has visual references, prevent AI from improvising clothing
+                        desc += `. ⚠️ EXACT OUTFIT MANDATORY: This character MUST wear the EXACT clothing/outfit shown in their reference image. Copy every detail: shirt/top color and pattern, pants/bottom style and color, footwear type and color, all accessories (glasses, hats, jewelry, bags, props). Do NOT change, substitute, or "adapt" the outfit to the scene context. The reference image outfit is NON-NEGOTIABLE.`;
                     }
 
                     if (visualState) {
@@ -751,15 +784,14 @@ OUTPUT ONLY THE PROMPT. DO NOT OUTPUT MARKDOWN OR EXPLANATION.`;
 
 
             // --- 3.5 EXTRACT CORE ACTION ---
-            // Try to find the action part after "->" or at least pick key verbs
-            let coreAction = '';
+            // Simplified: cleanedContext already contains the full action.
+            // No need for separate coreActionPrompt — it was duplicating cleanedContext.
+            // If context has "->", extract just the action part for emphasis.
+            let coreActionEmphasis = '';
             if (cleanedContext.includes('->')) {
                 const parts = cleanedContext.split('->');
-                coreAction = parts[parts.length - 1].trim();
-            } else {
-                coreAction = cleanedContext; // Fallback
+                coreActionEmphasis = `KEY ACTION: ${parts[parts.length - 1].trim()}.`;
             }
-            const coreActionPrompt = `CORE ACTION: ${coreAction.toUpperCase()}. (Ensure high dynamic energy, motion blur if applicable, realistic physics).`;
 
             // --- 4. OPTION C: SCENE-BY-SCENE POSE OVERRIDE (CRITICAL FOR CONTINUITY) ---
             // Extract SPECIFIC poses from VO text and enforce them at TOP of prompt
@@ -827,13 +859,18 @@ ${poseOverrides.map((p, i) => `${i + 1}. ${p}`).join('\n')}
 - EACH CHARACTER MUST HAVE: exactly 2 arms, exactly 2 legs, exactly 5 fingers per hand
 - POSE MUST BE: anatomically correct, naturally proportioned, physically possible`;
 
+            // EQUIPMENT NEGATIVE PROMPT - Prevent rendering of film production equipment
+            // Root cause: Director presets contain literal equipment names ("camera rig", "gimbal")
+            // that AI interprets as objects to render. This negative blocks them at prompt level.
+            const equipmentNegativePrompt = `NEGATIVE: NO visible cameras, NO camera rigs, NO film equipment, NO tripods, NO dollies, NO crew members, NO boom microphones, NO lighting equipment, NO monitors, NO clapperboards. The scene should look like a PHOTOGRAPH, not a behind-the-scenes shot.`;
+
 
             // If Reasoning happened, it already built the style into the prompt. Don't override it brutally.
             const authoritativeStyle = reasonedContext
                 ? "STYLE ADAPTATION: Follow the style described in the main prompt."
                 : (baseImage || refinementPrompt)
                     ? "STYLE LOCK: MATCH SOURCE IMAGE."
-                    : `AUTHORITATIVE STYLE: ${styleInstruction.toUpperCase()}. ${negativeStyle}`;
+                    : `AUTHORITATIVE STYLE: ${styleInstruction.toUpperCase()}.`;
 
             // Shot Scale (Angle) is the ABSOLUTE PRIORITY for composition
             // If Reasoning happened, trust IT to set the angle (it knows if user asked for a change).
@@ -918,7 +955,7 @@ ${poseOverrides.map((p, i) => `${i + 1}. ${p}`).join('\n')}
                     try {
                         const transition = await analyzeSceneContinuity(
                             userApiKey,
-                            { description: sceneToUpdate.contextDescription, action: coreAction, shotType: anglePrompt },
+                            { description: sceneToUpdate.contextDescription, action: cleanedContext, shotType: anglePrompt },
                             {
                                 description: prevScene.contextDescription,
                                 action: prevScene.actionDescription || prevScene.contextDescription,
@@ -1017,29 +1054,13 @@ ${poseOverrides.map((p, i) => `${i + 1}. ${p}`).join('\n')}
                     let spatialBackgroundInstruction = '';
 
                     if (prevCat === 'pov' && (currCat === 'medium' || currCat === 'close' || currCat === 'wide')) {
-                        spatialBackgroundInstruction = `
-⚠️ CRITICAL SPATIAL RULE - BACKGROUND MUST CHANGE:
-The previous shot was POV/Over-the-shoulder. Now the camera is FACING the character.
-This means:
-1. The BACKGROUND behind the character is NOW what we SAW in the previous POV shot
-2. If POV showed kitchen → Now we see character with kitchen BEHIND them
-3. The character's FRONT is now visible, their BACK was in the previous shot
-4. DO NOT keep the same background from POV - logically REVERSE the perspective
-
-Example: POV over shoulder looking at kitchen → Frontal shot should show character with dining room/living room/hallway BEHIND them (opposite direction)`;
+                        spatialBackgroundInstruction = `SPATIAL REVERSAL: Previous was POV. Now FACING character — background REVERSES (show what was behind camera).`;
                         console.log('[ImageGen] 🔄 SPATIAL REVERSAL: POV → Frontal, background must change!');
                     }
 
                     // Reverse case: going FROM frontal TO POV
                     if ((prevCat === 'medium' || prevCat === 'close' || prevCat === 'wide') && currCat === 'pov') {
-                        spatialBackgroundInstruction = `
-⚠️ CRITICAL SPATIAL RULE - POV PERSPECTIVE:
-Camera is moving BEHIND the character to show their POV.
-This means:
-1. We now SEE what the character is LOOKING AT
-2. The character's back/shoulder may be in frame
-3. Background shows the direction the character FACES
-4. This is the OPPOSITE direction from where the camera was before`;
+                        spatialBackgroundInstruction = `SPATIAL SHIFT: Now showing character's POV — background is what character FACES, back/shoulder may be in frame.`;
                         console.log('[ImageGen] 🔄 SPATIAL SHIFT: Frontal → POV, showing character\'s view!');
                     }
 
@@ -1047,6 +1068,7 @@ This means:
                     console.log('[ImageGen] 🎥 Camera Progression:', `${prevCat} → ${currCat}`);
                 }
             }
+
 
             // --- DIRECTOR DNA INJECTION ---
             let directorDNAPrompt = '';
@@ -1079,6 +1101,28 @@ This means:
             }
 
             if (activeDirector) {
+                // SANITIZE: Strip literal camera equipment terms that cause AI to render
+                // actual cameras/rigs in the image. Convert to cinematic EFFECT descriptions.
+                // Principle: "Show, Don't Tell" (prompt-engineering-patterns skill)
+                const sanitizeCameraTerms = (style: string): string => {
+                    return style
+                        .replace(/\bRotating camera rig\b/gi, 'smooth orbital tracking movement')
+                        .replace(/\bPOV cockpit shots?\b/gi, 'immersive first-person perspective')
+                        .replace(/\bPractical stunt coverage\b/gi, 'dynamic action framing')
+                        .replace(/\bIMAX extreme wide\b/gi, 'epic ultra-wide panoramic framing')
+                        .replace(/\bcamera rig\b/gi, 'smooth tracking')
+                        .replace(/\bcamera trap\b/gi, 'hidden perspective')
+                        .replace(/\b(gimbal|steadicam)\b/gi, 'smooth cinematic movement')
+                        .replace(/\b(crane|jib)\s/gi, 'elevated sweeping ')
+                        .replace(/\bdolly track\b/gi, 'smooth forward movement')
+                        .replace(/\bslider\b/gi, 'lateral glide')
+                        .replace(/\bring light\b/gi, 'circular catchlight')
+                        .replace(/\bLED wall\b/gi, 'ambient environment lighting')
+                        .replace(/\baction cam\b/gi, 'immersive POV')
+                        .replace(/\bmulti-camera\b/gi, 'multi-angle')
+                        .replace(/\binterrotron\b/gi, 'direct-to-lens intimate');
+                };
+
                 // Auto-detect Camera Only mode:
                 // 1. If explicitly enabled via directorCameraOnlyMode
                 // 2. OR if user has custom Meta Tokens (they want their own color grading)
@@ -1088,17 +1132,26 @@ This means:
                 if (useCameraOnlyMode) {
                     // Camera Only Mode: Only inject camera techniques, skip color DNA
                     if (activeDirector.signatureCameraStyle) {
-                        directorDNAPrompt = `[DIRECTOR CAMERA - ${activeDirector.name.toUpperCase()}]: Apply this director's CAMERA TECHNIQUES and FRAMING STYLE: ${activeDirector.signatureCameraStyle}. COLOR GRADING follows user's Meta Tokens/Style settings, NOT this director's color palette.`;
-                        console.log('[ImageGen] 🎬 Director CAMERA ONLY injected (auto-detect: customMetaTokens=' + hasCustomMetaTokens + '):', activeDirector.name, '| Camera:', activeDirector.signatureCameraStyle);
+                        const sanitizedCamera = sanitizeCameraTerms(activeDirector.signatureCameraStyle);
+                        directorDNAPrompt = `[DIRECTOR CAMERA - ${activeDirector.name.toUpperCase()}]: Apply this director's CAMERA TECHNIQUES and FRAMING STYLE: ${sanitizedCamera}. COLOR GRADING follows user's Meta Tokens/Style settings, NOT this director's color palette.`;
+                        console.log('[ImageGen] 🎬 Director CAMERA ONLY injected (auto-detect: customMetaTokens=' + hasCustomMetaTokens + '):', activeDirector.name, '| Camera:', sanitizedCamera);
                     }
                 } else {
                     // Full DNA Mode (default): Inject both color and camera
                     const cameraStyle = activeDirector.signatureCameraStyle
-                        ? `SIGNATURE CAMERA: ${activeDirector.signatureCameraStyle}.`
+                        ? `SIGNATURE CAMERA: ${sanitizeCameraTerms(activeDirector.signatureCameraStyle)}.`
                         : '';
                     directorDNAPrompt = `[DIRECTORIAL VISION - ${activeDirector.name.toUpperCase()}]: MANDATORY CINEMATIC STYLE. Visual DNA: ${activeDirector.dna}. ${cameraStyle} ${activeDirector.description}. ALL visual elements and camera work must reflect this director's signature style.`;
                     console.log('[ImageGen] 🎬 Director FULL DNA injected:', activeDirector.name, '| DNA:', activeDirector.dna, '| Camera:', activeDirector.signatureCameraStyle);
                 }
+            }
+
+            // --- SUPPRESS generic camera progression when Director provides specific techniques ---
+            // Principle: Avoid conflicting instructions (llm-prompt-optimizer skill)
+            // "Camera orbits 20°" conflicts with director techniques like "Static observation shots"
+            if (activeDirector?.signatureCameraStyle && cameraProgressionPrompt.includes('Camera orbits')) {
+                console.log('[ImageGen] 🎬 Suppressing generic camera progression — Director provides specific techniques');
+                cameraProgressionPrompt = '';
             }
 
             // --- DOP RESEARCH NOTES INJECTION (Session Memory) ---
@@ -1116,7 +1169,8 @@ This means:
             }
 
             // --- ANTI-COLLAGE INSTRUCTION ---
-            const antiCollagePromptFull = `!!! CRITICAL OUTPUT CONSTRAINT !!! Generate EXACTLY ONE single continuous scene/frame. ABSOLUTELY NO: split frames, collages, storyboards, multiple panels, side-by-side images, grid layouts, before/after comparisons, or any form of image division. The output MUST be ONE unified visual with ONE continuous composition. If the prompt implies multiple moments, choose the MOST IMPORTANT SINGLE MOMENT and render only that.`;
+            // Condensed from ~80 tokens to ~15 — AI image models understand short constraints well
+            const antiCollagePromptFull = `!!! ONE SINGLE FRAME ONLY. NO collage, grid, split, storyboard, or multi-panel. ONE continuous composition. !!!`;
             const antiCollagePromptShort = `!!! SINGLE IMAGE ONLY - NO COLLAGES/GRIDS !!!`;
 
             // === DETERMINE PROVIDER FOR PROMPT OPTIMIZATION ===
@@ -1133,7 +1187,7 @@ This means:
                 // GOMMO PROMPT: Subject-first, prioritize Visual Content
                 // Re-ordered to put Action and Characters before Style to fix logic/consistency
                 // ═══════════════════════════════════════════════════════════════
-                finalImagePrompt = `${dopCorrectionPrompt ? `!!! DOP CORRECTION: ${dopCorrectionPrompt} !!! ` : ''}${antiCollagePromptShort} SUBJECT & ACTION: ${coreActionPrompt} ${cleanedContext}. CHARACTERS: ${charPrompt}. ENVIRONMENT: ${groupEnvAnchor} ${timeWeatherLock}. STYLE: ${authoritativeStyle} ${directorDNAPrompt} ${metaTokens}. CAMERA: ${cinematographyPrompt || 'Auto'}.`.trim();
+                finalImagePrompt = `${dopCorrectionPrompt ? `!!! DOP CORRECTION: ${dopCorrectionPrompt} !!! ` : ''}${antiCollagePromptShort} SUBJECT & ACTION: ${coreActionEmphasis} ${cleanedContext}. CHARACTERS: ${charPrompt}. ENVIRONMENT: ${groupEnvAnchor} ${timeWeatherLock}. STYLE: ${authoritativeStyle} ${directorDNAPrompt} ${metaTokens}. CAMERA: ${cinematographyPrompt || 'Auto'}.`.trim();
                 console.log('[ImageGen] 🟡 GOMMO prompt (subject-first optimized)');
             } else {
                 // ═══════════════════════════════════════════════════════════════
@@ -1142,30 +1196,49 @@ This means:
                 // Fixes "Logic not correct" by prioritizing Action/Context over Style headers.
                 // ═══════════════════════════════════════════════════════════════
 
-                // CRITICAL: If DOP correction specified a camera angle, use THAT instead of UI settings
-                const effectiveCameraPrompt = cameraAngleOverrideFromDOP || cinematographyPrompt || 'High Quality';
+                // CRITICAL: Camera priority chain (Instruction Hierarchy principle):
+                // 1. DOP Correction override (highest)
+                // 2. User-selected camera angle (explicit choice)
+                // 3. Director's signature camera style (when user chose AUTO)
+                // 4. Fallback 'High Quality'
+                const isUserCameraAuto = !cinematographyPrompt || cinematographyPrompt === 'Auto' || cinematographyPrompt.trim() === '';
+                const directorCameraFallback = (isUserCameraAuto && activeDirector?.signatureCameraStyle)
+                    ? `Director ${activeDirector.name} technique: ${activeDirector.signatureCameraStyle}`
+                    : '';
+                const effectiveCameraPrompt = cameraAngleOverrideFromDOP || cinematographyPrompt || directorCameraFallback || 'High Quality';
+
+                if (directorCameraFallback && !cameraAngleOverrideFromDOP && isUserCameraAuto) {
+                    console.log(`[ImageGen] 🎬 Camera AUTO → Using Director ${activeDirector?.name} technique as camera instruction`);
+                }
+
                 const cameraOverrideNote = cameraAngleOverrideFromDOP
                     ? `!!! CAMERA ANGLE OVERRIDE FROM DOP CORRECTION: ${cameraAngleOverrideFromDOP} - IGNORE ALL OTHER CAMERA SETTINGS !!!`
                     : '';
 
+                // Prompt structure follows Instruction Hierarchy (prompt-engineering-patterns skill):
+                // [Rules/Constraints] → [Director Vision] → [Visual Core] → [Camera] → [Characters] → [Environment] → [Style]
                 finalImagePrompt = `
 ${dopCorrectionPrompt ? `!!! DOP CORRECTION: ${dopCorrectionPrompt} !!!` : ''}
 ${cameraOverrideNote}
 ${mandatoryPosePrompt}
 ${antiCollagePromptFull}
+${negativeStyle}
 ${anatomyNegativePrompt}
+${equipmentNegativePrompt}
+
+${directorDNAPrompt}
 
 [VISUAL CORE - SUBJECT & ACTION]:
-${continuityLinkInstruction}
+!!! PRIMARY SCENE DESCRIPTION (HIGHEST PRIORITY) !!!: ${cleanedContext}
+${coreActionEmphasis}
 ${characterStateContinuity}
+${continuityLinkInstruction}
 ${environmentLockPrompt}
-${coreActionPrompt}
-FULL SCENE ACTION: ${cleanedContext}
 
 [CAMERA - MANDATORY FRAMING]:
 ${cameraAngleOverrideFromDOP ? `FORCED CAMERA: ${cameraAngleOverrideFromDOP} (DOP OVERRIDE - MUST USE THIS EXACT ANGLE)` : scaleCmd} ${scaleLockInstruction} ${noDriftGuard}
 ${cameraProgressionPrompt}
-TECHNICAL CAMERA: ${effectiveCameraPrompt}
+CAMERA: ${effectiveCameraPrompt}
 
 [CHARACTERS & APPEARANCE]:
 ${charPrompt}
@@ -1176,10 +1249,9 @@ ${timeWeatherLock}
 ${globalStoryPrompt}
 
 [CINEMATOGRAPHY & STYLE]:
-${directorDNAPrompt}
 ${dopResearchPrompt}
 ${authoritativeStyle}
-STYLE DETAILS: ${metaTokens}`.trim().replace(/\n+/g, ' '); // Flatten to single line for API stability
+STYLE MOOD: ${metaTokens}`.trim().replace(/\n+/g, ' '); // Flatten to single line for API stability
                 console.log('[ImageGen] 🔵 GEMINI prompt (Context-First Re-ordered)');
             }
 
@@ -1308,8 +1380,16 @@ The text prompt below describes the ACTUAL scene you must create.` });
                         const isSheet = source === 'characterSheet';
                         // Character Sheet already contains face + body + multiple angles
                         const instruction = isSheet
-                            ? `This is the complete character reference sheet for "${char.name}" showing face, body, and multiple angles. Generate this EXACT person — same face, same body proportions, same features.${isReentry ? ' This character is re-entering the scene.' : ''}`
-                            : `This is the identity reference for "${char.name}". Generate this exact person with this exact face and body.${isReentry ? ' This character is re-entering the scene — use this exact appearance.' : ''}`;
+                            ? `🔒 [COMPLETE CHARACTER REFERENCE SHEET - ${char.name.toUpperCase()}]: This image shows the DEFINITIVE appearance of "${char.name}" from multiple angles.
+!!! COPY EVERYTHING EXACTLY !!!
+1. FACE: Same facial structure, eyes, nose, mouth, skin tone, wrinkles/marks
+2. HAIR: Same hairstyle, color, length, texture
+3. CLOTHING/OUTFIT: MUST wear the EXACT SAME clothes shown - same shirt/top (color, pattern, material), same pants/bottoms (style, color), same footwear (type, color)
+4. ACCESSORIES: Copy ALL accessories exactly - glasses, hats, jewelry, bags, belts, props (coffee mug, leash, etc.)
+5. BODY: Same build, proportions, posture
+!!! DO NOT substitute, modify, or "adapt" ANY clothing or accessories based on the scene context. The outfit in this reference sheet is NON-NEGOTIABLE. !!!
+${isReentry ? 'This character is re-entering the scene — use this exact appearance.' : ''}`
+                            : `This is the identity reference for "${char.name}". Generate this exact person with this exact face, body, clothing, and accessories.${isReentry ? ' This character is re-entering the scene — use this exact appearance.' : ''}`;
 
                         parts.push({ text: instruction });
                         parts.push(createInlineData(identityData.data, identityData.mimeType));
@@ -1418,7 +1498,7 @@ Each scene must have a DIFFERENT camera angle, framing, and composition. Follow 
                 } else if (groupObj) {
                     // WARN: No concept image - add stronger text-based instruction
                     console.warn(`[ImageGen] ⚠️ Group "${groupObj.name}" has no concept image. Environment may vary.`);
-                    continuityInstruction += `[NO CONCEPT IMAGE]: Strictly infer environment from "${groupObj.description}". Do NOT hallucinate different locations. `;
+                    continuityInstruction += `[NO CONCEPT IMAGE]: Infer environment from the GLOBAL SETTING described above. Do NOT hallucinate different locations. `;
                 }
 
                 // FIRST SCENE BACKUP: REMOVED — injecting any previous scene image causes
@@ -2147,19 +2227,17 @@ IGNORE any prior text descriptions if they conflict with this visual DNA.` });
                 const updatedScene = updatedState.scenes.find(s => s.id === scene.id);
                 const currentImage = updatedScene?.generatedImage;
 
-                // DOP Vision Validation - Re-enabled for raccord checking
-                // Validates visual continuity with previous scene
-                // User toggle: isDOPEnabled from state
+                // V6.1_local: Smart DOP - Score-based validation (replaces binary + Decision Agent)
+                // Validates visual continuity with previous scene using scoring 1-10
                 if (isDOPEnabled && validateRaccordWithVision && currentImage && userApiKey) {
                     const currentSceneIndex = updatedState.scenes.findIndex(s => s.id === scene.id);
                     const prevScene = currentSceneIndex > 0 ? updatedState.scenes[currentSceneIndex - 1] : null;
 
                     if (prevScene?.generatedImage) {
-                        setAgentState('dop', 'thinking', 'Đang kiểm tra tính nhất quán (Raccord) với cảnh trước...');
-                        console.log('[DOP] Validating raccord between scenes...');
+                        setAgentState('dop', 'thinking', 'Đang kiểm tra Raccord...');
+                        console.log('[DOP V6.1] Validating raccord...');
 
-
-                        // [DOP UI FEEDBACK] Show validation in progress
+                        // Show checking status
                         updateStateAndRecord(s => ({
                             ...s,
                             scenes: s.scenes.map(sc => sc.id === scene.id ? {
@@ -2168,9 +2246,6 @@ IGNORE any prior text descriptions if they conflict with this visual DNA.` });
                             } : sc)
                         }));
 
-                        // Max 1 retry: If still wrong, show error message for user review
-                        let MAX_DOP_RETRIES = 1;
-                        let retryCount = 0;
                         let lastValidation = await validateRaccordWithVision(
                             currentImage,
                             prevScene.generatedImage,
@@ -2179,188 +2254,75 @@ IGNORE any prior text descriptions if they conflict with this visual DNA.` });
                             userApiKey
                         );
 
-                        // DEBUG: Log full validation result
-                        console.log('[DOP] Validation result:', {
-                            isValid: lastValidation.isValid,
-                            errorCount: lastValidation.errors?.length || 0,
-                            errors: lastValidation.errors,
-                            decision: lastValidation.decision
-                        });
+                        const score = (lastValidation as any).score || (lastValidation.isValid ? 8 : 3);
+                        console.log(`[DOP V6.1] Score: ${score}/10, isValid: ${lastValidation.isValid}`);
 
-                        // Filter for critical errors (warrant regen)
-                        // character: face/identity wrong
-                        // prop: items missing/wrong
-                        // spatial: background/environment wrong
-                        const criticalErrors = lastValidation.errors.filter(e =>
-                            e.type === 'character' || e.type === 'prop' || e.type === 'spatial'
-                        );
-
-                        console.log('[DOP] Critical errors:', criticalErrors.length, criticalErrors);
-
-                        // FIX: If validation passed OR no critical errors, clear the checking status immediately
-                        if (lastValidation.isValid || criticalErrors.length === 0) {
+                        // V6.1_local: SCORE-BASED DECISIONS (no Decision Agent needed)
+                        if (score >= 7) {
+                            // AUTO-PASS: Great raccord
+                            console.log('[DOP V6.1] Score ≥7 → AUTO PASS');
                             updateStateAndRecord(s => ({
                                 ...s,
                                 scenes: s.scenes.map(sc => sc.id === scene.id ? {
                                     ...sc,
-                                    error: lastValidation.isValid ? null : `ℹ️ Minor issues (non-critical): ${lastValidation.errors.map(e => e.description).join('; ')}`
+                                    error: null,
+                                    dopFailed: false
                                 } : sc)
                             }));
-
-                            if (lastValidation.isValid) {
-                                console.log('[DOP] Raccord validation PASSED - clearing status');
-                                setAgentState('dop', 'success', `Cảnh ${scene.sceneNumber} khớp raccord hoàn hảo!`);
-                            } else {
-                                console.log('[DOP] Only minor issues found - continuing without retry');
-                                setAgentState('dop', 'idle', '');
-                            }
-                        }
-
-                        // Use Decision Agent if available, otherwise use simple retry logic
-                        if (!lastValidation.isValid && criticalErrors.length > 0) {
-                            console.log(`[DOP] RACCORD ERROR DETECTED:`, criticalErrors);
-
-                            // Get original prompt for decision agent
-                            const originalPrompt = updatedScene?.contextDescription || '';
-
-                            // Ask Decision Agent if we should retry
-                            let shouldRetry = true;
-                            let enhancedCorrection = lastValidation.correctionPrompt;
-
-                            if (makeRetryDecision && currentImage) {
-                                setAgentState('dop', 'speaking', 'Phát hiện lỗi Raccord! Đang phân tích khả năng sửa đổi...');
-                                console.log('[DOP Agent] Analyzing if retry will succeed...');
-
-
-                                // [DOP UI FEEDBACK] Show decision agent thinking
-                                updateStateAndRecord(s => ({
-                                    ...s,
-                                    scenes: s.scenes.map(sc => sc.id === scene.id ? {
-                                        ...sc,
-                                        error: '🧠 DOP Agent đang phân tích lỗi...'
-                                    } : sc)
-                                }));
-
-                                const decision = await makeRetryDecision(
-                                    currentImage,
-                                    prevScene.generatedImage,
-                                    originalPrompt,
-                                    criticalErrors,
-                                    userApiKey
-                                );
-
-                                console.log('[DOP Agent] Decision:', decision);
-
-                                // ALWAYS TRY ONCE before giving up
-                                // Decision Agent now only affects enhancement prompt, not skip decision
-                                if (decision.action === 'skip' && retryCount === 0) {
-                                    console.log('[DOP Agent] Would skip, but forcing 1 retry first');
-                                    // Still try once with enhanced correction
-                                    if (decision.enhancedPrompt) {
-                                        enhancedCorrection = decision.enhancedPrompt;
-                                    }
-                                    // Mark that this is a "last chance" retry
-                                    MAX_DOP_RETRIES = 1;
-                                } else if (decision.action === 'skip' && retryCount >= 1) {
-                                    // Already retried once, now truly skip
-                                    console.log('[DOP Agent] SKIP after 1 retry - errors are unfixable');
-                                    shouldRetry = false;
-
-                                    // FIX: Clear checking status and show clear unfixable message
-                                    const unfixableMsg = decision.reason.includes('face') || decision.reason.includes('identity')
-                                        ? `🚫 UNFIXABLE: Nhân vật khác (AI không thể sửa - cần chọn reference khác)`
-                                        : `⚠️ DOP: Đã retry 1 lần nhưng vẫn lỗi - ${decision.reason}`;
-
-                                    updateStateAndRecord(s => ({
-                                        ...s,
-                                        scenes: s.scenes.map(sc => sc.id === scene.id ? {
-                                            ...sc,
-                                            error: unfixableMsg,
-                                            dopFailed: true
-                                        } : sc)
-                                    }));
-
-                                    setAgentState('dop', 'error', 'Lỗi không thể sửa sau 1 retry');
-                                    if (addProductionLog) {
-                                        addProductionLog('dop', unfixableMsg, 'warning');
-                                    }
-                                } else if (decision.action === 'try_once') {
-                                    MAX_DOP_RETRIES = 1;
-                                    if (decision.enhancedPrompt) {
-                                        enhancedCorrection = decision.enhancedPrompt;
-                                    }
-                                } else if (decision.enhancedPrompt) {
-                                    enhancedCorrection = decision.enhancedPrompt;
-                                }
+                            setAgentState('dop', 'success', `Cảnh ${scene.sceneNumber} raccord OK! (${score}/10)`);
+                            if (addProductionLog) {
+                                addProductionLog('dop', `✅ Cảnh ${scene.sceneNumber} raccord score: ${score}/10`, 'success');
                             }
 
-                            // Only retry if Decision Agent approves
-                            while (shouldRetry && !lastValidation.isValid && retryCount < MAX_DOP_RETRIES) {
-                                // [Fix] Check stop signal inside retry loop
-                                if (stopRef.current) {
-                                    console.log('[DOP] Batch stopped during retry.');
-                                    break;
-                                }
+                        } else if (score >= 4) {
+                            // SOFT-PASS: Accept with warning, no retry
+                            console.log(`[DOP V6.1] Score ${score} (4-6) → SOFT PASS + warning`);
+                            const issueText = lastValidation.errors.map(e => e.description).join('; ');
+                            updateStateAndRecord(s => ({
+                                ...s,
+                                scenes: s.scenes.map(sc => sc.id === scene.id ? {
+                                    ...sc,
+                                    error: `ℹ️ Raccord ${score}/10: ${issueText || 'Minor differences'}`,
+                                    dopFailed: false
+                                } : sc)
+                            }));
+                            setAgentState('dop', 'idle', `Cảnh ${scene.sceneNumber}: ${score}/10 - chấp nhận`);
+                            if (addProductionLog) {
+                                addProductionLog('dop', `⚠️ Cảnh ${scene.sceneNumber} raccord ${score}/10: ${issueText || 'Minor issues'} - chấp nhận`, 'warning');
+                            }
 
-                                console.log(`[DOP] Retrying with enhanced correction (attempt ${retryCount + 1}/${MAX_DOP_RETRIES})`);
+                        } else {
+                            // HARD-FAIL: Score < 4 → Retry 1 time (no Decision Agent)
+                            console.log(`[DOP V6.1] Score ${score} (<4) → RETRY`);
+                            if (addProductionLog) {
+                                addProductionLog('dop', `🔄 Cảnh ${scene.sceneNumber} raccord ${score}/10 - thử lại...`, 'warning');
+                            }
 
-                                // Clear the bad image and regenerate with correction
+                            // Check stop signal
+                            if (!stopRef.current) {
+                                setAgentState('dop', 'speaking', `Raccord ${score}/10 - Đang thử lại...`);
+
+                                // Clear bad image and retry with correction
                                 updateStateAndRecord(s => ({
                                     ...s,
                                     scenes: s.scenes.map(sc => sc.id === scene.id ? {
                                         ...sc,
                                         generatedImage: null,
-                                        error: `DOP Retry ${retryCount + 1}: ${lastValidation.errors.filter(e => e.type === 'character' || e.type === 'prop').map(e => e.description).join('; ')}`
+                                        error: `🔄 DOP Retry: Score ${score}/10`
                                     } : sc)
                                 }));
 
-                                // Wait a bit then regenerate with enhanced correction prompt
                                 await new Promise(r => setTimeout(r, 500));
 
-                                console.log('[DOP] Auto-regenerating with correction:', enhancedCorrection);
+                                // Build retry correction from validation response
+                                const correctionPrompt = lastValidation.correctionPrompt || '';
+                                const retryBoost = '!!! CRITICAL: Match the EXACT character from the reference. Same face, same outfit, same style. !!!';
+                                const retryPrompt = `${retryBoost} ${correctionPrompt}`.trim() || undefined;
 
-                                // Construct Negative Prompt based on specific errors
-                                const negativeConstraints: string[] = [];
-                                let retryBoost = '';
+                                console.log('[DOP V6.1] Retrying with correction:', correctionPrompt?.substring(0, 100) || 'identity boost');
 
-                                lastValidation.errors.forEach(e => {
-                                    const desc = e.description.toLowerCase();
-                                    if (e.type === 'character' || desc.includes('face') || desc.includes('person')) {
-                                        negativeConstraints.push('wrong person', 'different face', 'extra people', 'ugly face', 'distorted face');
-                                        // STRONG IDENTITY FIX
-                                        retryBoost += ' !!! CRITICAL IDENTITY LOCK !!! Match the EXACT face from Face ID reference. Copy facial bone structure, eye shape, nose, mouth PRECISELY. Do NOT create a new person. ';
-                                    }
-                                    if (e.type === 'prop' || desc.includes('missing')) {
-                                        negativeConstraints.push('missing object', 'floating objects', 'bad hands', 'mutated');
-                                        retryBoost += ' Ensure ALL props from the scene are VISIBLE and correctly positioned. ';
-                                    }
-                                    if (e.type === 'lighting') {
-                                        negativeConstraints.push('bad lighting', 'wrong exposure', 'dark image');
-                                    }
-                                    if (e.type === 'spatial' || desc.includes('scale') || desc.includes('perspective') || desc.includes('floating')) {
-                                        negativeConstraints.push('same background', 'floating furniture', 'double exposure', 'collage', 'surreal', 'bad perspective');
-                                    }
-                                    if (desc.includes('static background') || desc.includes('identical') || desc.includes('wallpaper')) {
-                                        negativeConstraints.push('static background', 'identical composition', 'same pixels', 'exact match', 'repetitive');
-                                        // JITTER FIX: Force camera movement
-                                        retryBoost += ' (CAMERA MOVEMENT: Shift angle slightly! Dynamic perspective change! Do not reuse exact background pixels!) ';
-                                    }
-                                    if (desc.includes('outfit') || desc.includes('clothing') || desc.includes('costume')) {
-                                        retryBoost += ' OUTFIT LOCK: Character MUST wear the EXACT same clothes as in the reference. Copy colors, patterns, accessories. ';
-                                    }
-                                });
-
-                                const negativePrompt = negativeConstraints.length > 0
-                                    ? `(${[...new Set(negativeConstraints)].join(', ')})`
-                                    : undefined;
-
-                                // Construct enhanced retry prompt with corrections
-                                const retryPrompt = `${retryBoost}${enhancedCorrection || ''}`.trim() || undefined;
-
-                                console.log('[DOP] Retry with identity boost:', retryBoost?.substring(0, 100) || '');
-
-                                // Pass previous scene image as reference for continuity
-                                await performImageGeneration(scene.id, retryPrompt, false, prevScene.generatedImage, undefined, negativePrompt);
+                                // Retry with previous scene as reference
+                                await performImageGeneration(scene.id, retryPrompt, false, prevScene.generatedImage, undefined);
 
                                 // Re-validate
                                 const reUpdatedState = stateRef.current;
@@ -2368,73 +2330,51 @@ IGNORE any prior text descriptions if they conflict with this visual DNA.` });
                                 const newImage = reUpdatedScene?.generatedImage;
 
                                 if (newImage) {
-                                    lastValidation = await validateRaccordWithVision(
+                                    const reValidation = await validateRaccordWithVision(
                                         newImage,
                                         prevScene.generatedImage,
                                         reUpdatedScene!,
                                         prevScene,
                                         userApiKey
                                     );
+                                    const newScore = (reValidation as any).score || (reValidation.isValid ? 8 : 3);
+                                    console.log(`[DOP V6.1] Retry score: ${newScore}/10`);
 
-                                    // [Fix] Re-evaluate critical errors to determine if we should continue retrying
-                                    const currentCriticalErrors = lastValidation.errors.filter(e =>
-                                        e.type === 'character' || e.type === 'prop'
-                                    );
-
-                                    // If no critical errors remain (only minor ones), stop retrying
-                                    if (currentCriticalErrors.length === 0) {
-                                        console.log('[DOP] Critical errors resolved. Stopping retries.');
-                                        break;
+                                    if (newScore >= 4) {
+                                        // Retry succeeded
+                                        updateStateAndRecord(s => ({
+                                            ...s,
+                                            scenes: s.scenes.map(sc => sc.id === scene.id ? {
+                                                ...sc,
+                                                error: newScore >= 7 ? null : `ℹ️ Raccord ${newScore}/10 (sau retry)`,
+                                                dopFailed: false
+                                            } : sc)
+                                        }));
+                                        setAgentState('dop', 'success', `Cảnh ${scene.sceneNumber} OK sau retry! (${newScore}/10)`);
+                                        if (addProductionLog) {
+                                            addProductionLog('dop', `✅ Cảnh ${scene.sceneNumber} OK sau retry: ${newScore}/10`, 'success');
+                                        }
+                                    } else {
+                                        // Still failed after retry — mark for manual review
+                                        updateStateAndRecord(s => ({
+                                            ...s,
+                                            scenes: s.scenes.map(sc => sc.id === scene.id ? {
+                                                ...sc,
+                                                error: `⚠️ Raccord ${newScore}/10 sau retry - cần review`,
+                                                dopFailed: true
+                                            } : sc)
+                                        }));
+                                        setAgentState('dop', 'error', `Cảnh ${scene.sceneNumber}: ${newScore}/10 - cần review`);
+                                        if (addProductionLog) {
+                                            addProductionLog('dop', `⚠️ Cảnh ${scene.sceneNumber} vẫn ${newScore}/10 sau retry - tiếp tục`, 'warning');
+                                        }
                                     }
                                 } else {
-                                    // If generation failed (no image), stick with previous validation result or break
-                                    console.warn('[DOP] Retry generation failed to produce image.');
-                                    break;
+                                    console.warn('[DOP V6.1] Retry failed to produce image');
+                                    setAgentState('dop', 'error', `Retry thất bại`);
                                 }
-
-                                retryCount++;
                             }
                         }
-
-                        if (retryCount >= MAX_DOP_RETRIES && !lastValidation.isValid) {
-                            console.warn('[DOP] Max retries reached. Marking scene as FAILED but CONTINUING batch.');
-                            if (addProductionLog) {
-                                addProductionLog('dop', `⚠️ Cảnh ${scene.sceneNumber} lỗi raccord - đã bỏ qua. Tiếp tục cảnh tiếp theo.`, 'warning');
-                            }
-
-                            // Mark scene as failed with clear error message
-                            updateStateAndRecord(s => ({
-                                ...s,
-                                scenes: s.scenes.map(sc => sc.id === scene.id ? {
-                                    ...sc,
-                                    // Keep the generated image but mark as needs review
-                                    error: `⚠️ DOP FAILED: ${lastValidation.errors.map(e => e.description).join('; ')} - Cần review thủ công`,
-                                    dopFailed: true // Flag for next scene to skip this as reference
-                                } : sc)
-                            }));
-
-                            setAgentState('dop', 'error', `Cảnh ${scene.sceneNumber} lỗi - tiếp tục cảnh sau`);
-
-                            // DO NOT RETURN - Continue to next scene
-                            // Next scene will check dopFailed flag and use last GOOD scene as reference
-                        } else if (lastValidation.isValid) {
-                            console.log('[DOP] Raccord validation PASSED');
-                            if (addProductionLog) {
-                                addProductionLog('dop', `Cảnh ${scene.sceneNumber} khớp raccord hoàn hảo. Tiếp tục sản xuất.`, 'success');
-                            }
-                            // [DOP UI FEEDBACK] Clear status on success
-                            updateStateAndRecord(s => ({
-                                ...s,
-                                scenes: s.scenes.map(sc => sc.id === scene.id ? {
-                                    ...sc,
-                                    error: null, // Clear the status indicator
-                                    dopFailed: false // This is a GOOD reference for future scenes
-                                } : sc)
-                            }));
-
-                            setAgentState('dop', 'success', `Cảnh ${scene.sceneNumber} khớp raccord hoàn hảo!`);
-                        }
-
                     }
                 }
 
@@ -2466,7 +2406,7 @@ IGNORE any prior text descriptions if they conflict with this visual DNA.` });
                 setAgentState('director', 'idle', 'Đã dừng production.');
             }
         }
-    }, [state.scenes, performImageGeneration, isDOPEnabled, validateRaccordWithVision, makeRetryDecision, userApiKey, stateRef, updateStateAndRecord, setAgentState]);
+    }, [state.scenes, performImageGeneration, isDOPEnabled, validateRaccordWithVision, userApiKey, stateRef, updateStateAndRecord, setAgentState]);
 
 
     return {
